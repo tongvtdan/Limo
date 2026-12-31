@@ -20,9 +20,18 @@ Limo reads the subscription windows reported by Claude Code, Codex, Google Antig
 - See stale or unavailable readings as unknown, not zero.
 - Optionally enable macOS notifications for low capacity.
 
+## Platform support
+
+| Platform | Status |
+| --- | --- |
+| macOS on Apple Silicon | Supported target: macOS 15 or later. Tested on macOS 27.3; earlier versions have not been verified. |
+| macOS on Intel | Not supported by this build. |
+| Windows | Not supported or tested. No Windows build is available. |
+| Linux | Not supported or tested. No Linux build is available. |
+
 ## Build and run
 
-**Apple Silicon · macOS 15+ · Xcode Command Line Tools · Blood 0.0.28 · Python 3.** Built and tested on Apple Silicon with macOS 27.3. The macOS 15 minimum is the deployment target, not a claim that every supported version has been tested.
+**Apple Silicon · macOS 15+ · Xcode Command Line Tools · Blood 0.0.28 · Python 3.**
 
 1. Install the Xcode Command Line Tools (`xcode-select --install`) and the pinned [Blood 0.0.28 release](https://github.com/anomalyco/blood/releases/tag/v0.0.28). Follow the [Blood setup guide](https://github.com/anomalyco/blood#get-started), and confirm `blood --version` reports `0.0.28`. The build also checks `~/.blood/bin`.
 2. Install and sign in to the **provider CLIs you use**. They are optional for building and testing and are never bundled.

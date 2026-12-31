@@ -9,7 +9,8 @@ ROOT = Path(__file__).resolve().parent.parent
 FILES = (
     '.gitignore README.md LICENSE PRIVACY.md SECURITY.md CONTRIBUTING.md CHANGELOG.md '
     'RELEASING.md THIRD_PARTY_NOTICES.md LICENSES/Blood-MIT.txt '
-    '.github/ISSUE_TEMPLATE/bug_report.md scripts/export_source.py evidence/limo-preview.png '
+    '.github/ISSUE_TEMPLATE/bug_report.md scripts/export_source.py '
+    'evidence/limo-preview.png evidence/limo-focus.png evidence/limo-settings.png '
     'app/.gitignore app/Info.plist app/README.md app/build.sh app/install.sh app/integration.py '
     'app/package.blood app/main.blood app/transport.blood '
     'app/model.blood app/rules.blood app/tests.blood app/claude.blood app/codex.blood '

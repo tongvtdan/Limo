@@ -1,10 +1,18 @@
 # Limo
 
-Initial release candidate: **v0.12.0**.
+Initial source release: **v0.12.0**.
 
 **See what’s left of your AI subscription limits, without leaving your Mac’s menu bar.**
 
-![Limo in dark and light mode; sample quota data](evidence/limo-preview.png)
+<table>
+  <tr><th>Windows · Dark</th><th>Focus · Light</th></tr>
+  <tr>
+    <td valign="top"><img src="evidence/limo-preview.png" width="372" alt="Limo in dark mode showing all quota windows"></td>
+    <td valign="top"><img src="evidence/limo-focus.png" width="372" alt="Limo in light mode showing the tightest quota window per provider"></td>
+  </tr>
+</table>
+
+Screenshots use sample quota data. [See Settings in v0.12.0](evidence/limo-settings.png).
 
 Limo reads the subscription windows reported by Claude Code, Codex, Google Antigravity (Gemini), and Grok. See remaining or used capacity and the next reset. It’s not a token counter, API billing dashboard, or prediction of how much work a quota will cover.
 
@@ -26,7 +34,7 @@ Limo reads the subscription windows reported by Claude Code, Codex, Google Antig
    open dist/Limo.app
    ```
 
-To install for your user, run `sh app/install.sh`. This installs to `~/Applications/Limo.app`. Quit any running Limo instance before launching another copy from `dist/`. Builds are signed ad hoc for local use; the first public release is planned as **source only**, not a signed or notarized download.
+To install for your user, run `sh app/install.sh`. This installs to `~/Applications/Limo.app`. Quit any running Limo instance before launching another copy from `dist/`. Builds are signed ad hoc for local use; v0.12.0 is **source only**, not a signed or notarized download.
 
 ## Provider support
 

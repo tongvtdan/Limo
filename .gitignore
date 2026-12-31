@@ -16,3 +16,5 @@ __pycache__/
 /app/brand/Limo/Limo-Preview.png
 /evidence/*
 !/evidence/limo-preview.png
+!/evidence/limo-focus.png
+!/evidence/limo-settings.png

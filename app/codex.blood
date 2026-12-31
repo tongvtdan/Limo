@@ -1,0 +1,52 @@
+namespace limo
+
+priv fn codex_window(mut snapshot: Snapshot, bucket: std.json.Cursor, key: str, limit_id: str, scope: str, now: u64) fails { std.json.Bad } {
+    let .Some(item) = bucket.opt_field(key)? else { return }
+    if item.kind()? is .Null { return }
+    let used = item.field("usedPercent")?.as_f64()?
+    let minutes = item.field("windowDurationMins")?.as_u64()?
+    let reset = item.u64_or("resetsAt", 0)?
+    if minutes == 0 {
+        snapshot.partial = true
+        return
+    }
+    let base = window_label(minutes)
+    let label = if scope == "" { base.clone() } else { "${base} · ${scope}" }
+    let _ = admit(mut snapshot, "${limit_id}.${key}", label, scope, minutes, used, reset, now)
+}
+
+priv fn codex_bucket(mut snapshot: Snapshot, bucket: std.json.Cursor, limit_id: str, now: u64) fails { std.json.Bad } {
+    let name = bucket.opt_str("limitName")? ?? limit_id.clone()
+    let scope = if limit_id == "codex" { "" } else { name }
+    codex_window(mut snapshot, bucket, "primary", limit_id, scope, now)?
+    codex_window(mut snapshot, bucket, "secondary", limit_id, scope, now)?
+}
+
+/// Parses the `result` of `account/rateLimits/read`.
+pub fn parse_codex(result: std.json.Cursor, now: u64) -> Snapshot fails { std.json.Bad } {
+    let snapshot = empty("codex", "ok", now)
+    let main = result.field("rateLimits")?
+    snapshot.plan = main.opt_str("planType")? ?? ""
+    if result.opt_str("accountId")? is .Some(account) {
+        snapshot.account = account_tag(account)
+    }
+    let seen: u64 = 0
+    if result.opt_field("rateLimitsByLimitId")? is .Some(by) {
+        if by.kind()? is .Object {
+            let fields = by
+            while fields.next_field()? is .Some(entry) {
+                let .Some(limit_id) = (try entry.key_raw.to_str()).ok() else { continue }
+                codex_bucket(mut snapshot, entry.value, limit_id, now)?
+                seen += 1
+            }
+        }
+    }
+    if seen == 0 {
+        codex_bucket(mut snapshot, main, "codex", now)?
+    }
+    if snapshot.windows.is_empty() {
+        snapshot.state = "no_data"
+    }
+    order(mut snapshot)
+    snapshot
+}

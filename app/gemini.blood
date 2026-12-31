@@ -1,0 +1,75 @@
+namespace limo
+
+priv fn window_of(name: str) -> (str, u64) {
+    let lower = std.text.ascii_lower_str(name)
+    if std.text.contains(lower, "week") {
+        ("Week", 10080)
+    } else if std.text.contains(lower, "five") || std.text.contains(lower, "hour") || std.text.contains(lower, "5h") {
+        ("5h", 300)
+    } else if std.text.contains(lower, "dai") || std.text.contains(lower, "day") {
+        ("1d", 1440)
+    } else {
+        (name.clone(), 0)
+    }
+}
+
+/// The reset instant, 0 when the bucket has none.
+priv fn bucket_reset(bucket: std.json.Cursor) -> u64 fails { std.json.Bad, std.Malformed, std.Overflow, Unreadable } {
+    let stamp = bucket.opt_str("reset_time")? ?? ""
+    if stamp == "" { 0 } else { epoch_seconds(stamp)? }
+}
+
+priv fn gemini_group(mut snapshot: Snapshot, group: std.json.Cursor, now: u64) -> bool fails { std.json.Bad, std.Malformed, std.Overflow, Unreadable } {
+    let name = group.str_or("name", "")?
+    let scope = if name.starts_with("Gemini") {
+        ""
+    } else if name.starts_with("Claude") {
+        "Claude/GPT"
+    } else {
+        name.clone()
+    }
+    let buckets = group.field("buckets")?
+    while buckets.next_elem()? is .Some(bucket) {
+        // A bucket without a fraction cannot be shown, and hiding it could overstate what is left.
+        let .Some(remaining) = bucket.opt_f64("remaining_fraction")? else { return false }
+        let (base, minutes) = window_of(bucket.str_or("window", "")?)
+        let label = if scope == "" { base.clone() } else { "${base} · ${scope}" }
+        let id = bucket.str_or("id", label)?
+        let reset = bucket_reset(bucket)?
+        let _ = admit(mut snapshot, id, label, scope, minutes, (1.0 - remaining) * 100.0, reset, now)
+    }
+    true
+}
+
+/// Parses `agy usage --json`, refusing any report that is not proven free.
+pub fn parse_gemini(report: std.json.Cursor, now: u64) -> Snapshot fails { std.json.Bad } {
+    let turns = report.opt_u64("num_turns")? ?? 1
+    let tokens: u64 = 1
+    if report.opt_field("usage")? is .Some(usage) {
+        tokens = usage.opt_u64("total_tokens")? ?? 1
+    }
+    if turns != 0 || tokens != 0 {
+        return empty("gemini", "blocked", now)
+    }
+    if report.str_or("status", "")? != "SUCCESS" {
+        return empty("gemini", "error", now)
+    }
+    let snapshot = empty("gemini", "ok", now)
+    let groups = report.field("command")?.field("data")?.field("groups")?
+    while groups.next_elem()? is .Some(group) {
+        let readable = gemini_group(mut snapshot, group, now) catch {
+            std.json.Bad { .. } => false,
+            std.Malformed { .. } => false,
+            std.Overflow { .. } => false,
+            Unreadable.Format => false,
+        }
+        if !readable {
+            return empty("gemini", "format", now)
+        }
+    }
+    if snapshot.windows.is_empty() {
+        snapshot.state = "no_data"
+    }
+    order(mut snapshot)
+    snapshot
+}

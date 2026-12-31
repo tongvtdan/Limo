@@ -1,0 +1,18 @@
+.DS_Store
+/dist/
+/*.app
+**/.blood/
+__pycache__/
+*.pyc
+.env
+.env.*
+*.log
+/sketches/
+/PRD.md
+/app/logos/
+# Local brand working exports, not part of the source release.
+/app/brand/Limo/Limo-Mark-on-*
+/app/brand/Limo/Limo-Wordmark-on-*
+/app/brand/Limo/Limo-Preview.png
+/evidence/*
+!/evidence/limo-preview.png

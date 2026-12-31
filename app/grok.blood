@@ -1,0 +1,62 @@
+namespace limo
+
+/// One plan-wide window. An unknown period or an unreadable instant rejects the reading.
+priv fn grok_window(used: f64, label: str, minutes: u64, stamp: str, plan: str, now: u64) -> Snapshot {
+    let reset: u64 = 0
+    if stamp != "" {
+        try {
+            reset = epoch_seconds(stamp)?
+        } catch {
+            std.Malformed { .. } => { return empty("grok", "format", now) }
+            std.Overflow { .. } => { return empty("grok", "format", now) }
+            Unreadable.Format => { return empty("grok", "format", now) }
+        }
+    }
+    let snapshot = empty("grok", "ok", now)
+    snapshot.plan = plan.clone()
+    if !admit(mut snapshot, "plan", label, "", minutes, used, reset, now) {
+        snapshot.state = "no_data"
+    }
+    snapshot
+}
+
+/// Parses the documented `grok usage --json`.
+pub fn parse_grok_usage(report: std.json.Cursor, now: u64) -> Snapshot fails { std.json.Bad } {
+    let status = report.str_or("status", "")?
+    if status == "noBillingData" {
+        return empty("grok", "no_data", now)
+    }
+    if status == "apiKey" || status == "modelEndpoint" || status == "managedByTeam" || status == "selfMetered" {
+        return empty("grok", "unsupported", now)
+    }
+    if status != "ok" {
+        return empty("grok", "format", now)
+    }
+    let .Some(used) = report.opt_f64("usedPercent")? else { return empty("grok", "no_data", now) }
+    let period = report.opt_str("period")? ?? ""
+    if period != "weekly" && period != "monthly" {
+        return empty("grok", "format", now)
+    }
+    let label = if period == "weekly" { "Week" } else { "Month" }
+    let minutes: u64 = if period == "weekly" { 10080 } else { 43200 }
+    grok_window(used, label, minutes, report.opt_str("resetsAt")? ?? "", report.opt_str("plan")? ?? "", now)
+}
+
+/// Parses the result of the undocumented `_x.ai/billing` request.
+pub fn parse_grok_billing(result: std.json.Cursor, now: u64) -> Snapshot fails { std.json.Bad } {
+    let body = result.opt_field("result")? ?? result
+    let config = body.field("config")?
+    // An omitted percentage could mean zero used, but that is a guess, so it stays unknown.
+    let .Some(used) = config.opt_f64("creditUsagePercent")? else { return empty("grok", "no_data", now) }
+    let period = config.field("currentPeriod")?
+    let kind = period.str_or("type", "")?
+    if kind != "USAGE_PERIOD_TYPE_WEEKLY" && kind != "USAGE_PERIOD_TYPE_MONTHLY" {
+        return empty("grok", "format", now)
+    }
+    let weekly = kind == "USAGE_PERIOD_TYPE_WEEKLY"
+    let label = if weekly { "Week" } else { "Month" }
+    let minutes: u64 = if weekly { 10080 } else { 43200 }
+    let snapshot = grok_window(used, label, minutes, period.str_or("end", "")?, body.opt_str("subscription_tier")? ?? "", now)
+    snapshot.experimental = true
+    snapshot
+}

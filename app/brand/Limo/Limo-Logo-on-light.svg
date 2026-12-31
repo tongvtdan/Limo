@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1460" height="404" viewBox="0 0 730 202">
+<title>Limo</title>
+<defs>
+<radialGradient id="plate" cx=".15" cy="-.1" r="1.24"><stop stop-color="#374b42"/><stop offset=".43" stop-color="#192c2a"/><stop offset="1" stop-color="#091316"/></radialGradient>
+<linearGradient id="edge" x2=".25" y2="1"><stop stop-color="#c1e4cb" stop-opacity=".55"/><stop offset=".55" stop-color="#5b8c80" stop-opacity=".14"/><stop offset="1" stop-color="#03090c"/></linearGradient>
+<linearGradient id="lime" x1=".46" y1=".02" x2=".25" y2="1"><stop stop-color="#f4ff96"/><stop offset=".38" stop-color="#d5ff53"/><stop offset=".76" stop-color="#a8f84e"/><stop offset="1" stop-color="#60e89b"/></linearGradient>
+<linearGradient id="lemon" x2=".55" y2="1"><stop stop-color="#f6ffbb"/><stop offset="1" stop-color="#c6fc42"/></linearGradient>
+<filter id="blur" x="-35%" y="-35%" width="170%" height="170%" color-interpolation-filters="sRGB"><feGaussianBlur stdDeviation="14"/></filter>
+</defs><g transform="translate(-83 -69) scale(.34)"><path d="M264 298a74 74 0 0 1 148 0V523Q412 630 517 630H722a74 74 0 0 1 0 148H500Q264 778 264 542Z" fill="#102420"/><g stroke-width="82" stroke-linecap="round" fill="none">
+<path d="M520 273 A260 260 0 0 1 780 533" stroke="#b5cbc0"/>
+<path d="M520 273 A260 260 0 0 1 678.75 327.08" stroke="#102420"/>
+</g>
+<path d="M-48 -6 C-44 -38 -23 -94 -9 -132 Q0 -155 9 -132 C23 -94 44 -38 48 -6 A48.37 48.37 0 1 1 -48 -6Z" transform="translate(531 514) rotate(38)" fill="#579c12"/></g><g transform="translate(229 18)"><g fill="none" stroke="#102420" stroke-linecap="round" stroke-width="33">
+<path d="M18 22V111 Q18 150 57 150H98"/>
+<path d="M144 68V150"/>
+<path d="M194 150V68 M194 104C194 51 269 51 269 103V150 M269 104C269 51 344 51 344 103V150"/>
+<circle cx="433" cy="109" r="43"/>
+</g><circle cx="144" cy="21" r="18.5" fill="#68ab11"/></g>
+</svg>

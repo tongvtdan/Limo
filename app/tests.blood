@@ -1,0 +1,146 @@
+namespace limo
+
+// 2026-12-31 02:00:00 UTC
+const NOW: u64 = 1798682400
+
+priv fn reading(provider: str, left: f64, reset: u64) -> Snapshot {
+    let snapshot = empty(provider, "ok", NOW)
+    let _ = admit(mut snapshot, "week", "Week", "", 10080, 100.0 - left, reset, NOW)
+    snapshot
+}
+
+priv fn verdict(move snapshots: Vec<Snapshot>, move ledger: Vec<Mark>) -> Verdict {
+    judge(Input { now: NOW, order: ["claude", "codex"], pinned: ["claude", "codex"], snapshots, ledger })
+}
+
+test "codex buckets keep model quotas apart from the account quota" {
+    let raw = std.bytes.of_str(r#"{"accountId":"a","rateLimits":{"planType":"plus","primary":null},"rateLimitsByLimitId":{"codex":{"limitName":null,"primary":{"usedPercent":66,"windowDurationMins":10080,"resetsAt":1799199586},"secondary":null},"spark":{"limitName":"Spark","primary":{"usedPercent":99,"windowDurationMins":300,"resetsAt":1798690000}}}}"#)
+    let result = std.json.Cursor.new(raw.view_of())
+    let snapshot = parse_codex(result, NOW)?
+    assert snapshot.state == "ok" && snapshot.plan == "plus" && snapshot.account != "a"
+    assert snapshot.windows.len() == 2
+    assert snapshot.windows[0].label == "Week" && snapshot.windows[0].left == 34.0
+    assert snapshot.windows[1].label == "5h · Spark" && snapshot.windows[1].scope == "Spark"
+}
+
+test "claude windows keep a stable order, account windows first" {
+    let report = "You are currently using your subscription to power your Claude Code usage\n\nCurrent session: 13% used · 3h 56m of 5h · resets Dec 31 at 3:20am (UTC)\nCurrent week (all models): 60% used · day 3 of 7 · resets Jan 4, 2027 at 10pm (UTC)\nCurrent week (Fable): 100% used · resets Jan 4, 2027 at 10pm (UTC)\n\nLast 24h · 5 requests"
+    let snapshot = parse_usage(report, NOW)
+    assert snapshot.state == "ok" && snapshot.windows.len() == 3
+    assert snapshot.windows[0].label == "5h" && snapshot.windows[0].reset == NOW + 4800
+    assert snapshot.windows[1].label == "Week" && snapshot.windows[1].left == 40.0
+    assert snapshot.windows[1].reset == 1799100000
+    assert snapshot.windows[2].scope == "Fable" && snapshot.windows[2].left == 0.0
+}
+
+test "reset phrases roll over the day and the year" {
+    let time_only = parse_reset("1am (UTC)", NOW)?
+    assert time_only == NOW + 82800
+    let next_year = parse_reset("Jan 1 at 12am (UTC)", NOW)?
+    assert next_year == NOW + 79200
+    let foreign: Option<u64> = try parse_reset("Dec 31 at 10:20am (Asia/Saigon)", NOW)
+    assert foreign.is_none()
+}
+
+test "an unreadable quota line rejects the whole claude reading" {
+    let report = "You are currently using your subscription\nCurrent session: 13% used · resets Dec 31 at 3:20am (UTC)\nCurrent week (all models): lots used"
+    let snapshot = parse_usage(report, NOW)
+    assert snapshot.state == "format" && snapshot.windows.is_empty()
+    assert parse_usage("Total cost: $1.00", NOW).state == "unsupported"
+}
+
+test "expired and out of range windows are dropped and marked partial" {
+    let snapshot = empty("codex", "ok", NOW)
+    assert !admit(mut snapshot, "a", "5h", "", 300, 101.0, NOW + 1, NOW)
+    assert !admit(mut snapshot, "b", "5h", "", 300, 50.0, NOW, NOW)
+    assert snapshot.partial && snapshot.windows.is_empty()
+}
+
+test "a usage report that could have cost quota is refused" {
+    let spent = std.bytes.of_str(r#"{"num_turns":1,"total_cost_usd":0.01,"is_error":false,"result":""}"#)
+    let paid = read_report(std.json.Cursor.new(spent.view_of()), NOW)?
+    assert paid.state == "blocked"
+    let bare = std.bytes.of_str(r#"{"result":""}"#)
+    let unknown = read_report(std.json.Cursor.new(bare.view_of()), NOW)?
+    assert unknown.state == "blocked"
+}
+
+test "one alert per threshold per cycle, ignoring reset jitter" {
+    let first = verdict([reading("claude", 18.0, NOW + 9000)], [])
+    assert first.alerts.len() == 1 && first.alerts[0].level == 1
+    let again = verdict([reading("claude", 17.0, NOW + 9001)], [Mark { key: "claude||week", reset: NOW + 9000, level: 1 }])
+    assert again.alerts.is_empty()
+    let jump = verdict([reading("claude", 0.0, NOW + 9000)], [Mark { key: "claude||week", reset: NOW + 9000, level: 1 }])
+    assert jump.alerts.len() == 1 && jump.alerts[0].level == 3
+}
+
+test "recovery is announced once after exhaustion" {
+    let back = verdict([reading("claude", 100.0, NOW + 600000)], [Mark { key: "claude||week", reset: NOW - 5, level: 3 }])
+    assert back.alerts.len() == 1 && back.alerts[0].level == 0
+    assert back.ledger.len() == 1 && back.ledger[0].level == 0
+}
+
+test "stale readings raise nothing and keep the ledger" {
+    let old = reading("claude", 5.0, NOW + 9000)
+    old.observed = NOW - FRESH_SECONDS - 1
+    let result = verdict([old], [Mark { key: "claude||week", reset: NOW + 9000, level: 1 }])
+    assert result.alerts.is_empty() && result.ledger.len() == 1 && result.low == ""
+}
+
+test "an alternative needs more than a quarter left and complete data" {
+    let ample = verdict([reading("claude", 8.0, NOW + 900), reading("codex", 34.0, NOW + 900)], [])
+    assert ample.low == "claude" && ample.alternative == "codex"
+    let thin = verdict([reading("claude", 8.0, NOW + 900), reading("codex", 25.0, NOW + 900)], [])
+    assert thin.alternative == ""
+    let gappy = reading("codex", 90.0, NOW + 900)
+    gappy.partial = true
+    assert verdict([reading("claude", 8.0, NOW + 900), gappy], []).alternative == ""
+}
+
+test "account tags and labels" {
+    assert account_tag("a") != account_tag("b") && account_tag("") != ""
+    assert window_label(300) == "5h" && window_label(10080) == "Week" && window_label(1440) == "1d"
+}
+test "codex optional fields may be missing or null" {
+    let raw = std.bytes.of_str(r#"{"accountId":null,"rateLimitsByLimitId":null,"rateLimits":{"primary":{"usedPercent":25,"windowDurationMins":300},"secondary":null}}"#)
+    let snapshot = parse_codex(std.json.Cursor.new(raw.view_of()), NOW)?
+    assert snapshot.state == "ok" && snapshot.plan == "" && snapshot.windows.len() == 1
+    assert snapshot.windows[0].left == 75.0 && snapshot.windows[0].reset == 0
+}
+test "rfc 3339 instants become epoch seconds in any offset" {
+    assert epoch_seconds("2026-12-31T02:00:00Z")? == NOW
+    assert epoch_seconds("2026-12-31T02:00:00.345+00:00")? == NOW
+    assert epoch_seconds("2026-12-31T09:00:00+07:00")? == NOW
+}
+
+test "gemini groups keep other vendors apart and report remaining" {
+    let raw = std.bytes.of_str(r#"{"status":"SUCCESS","num_turns":0,"usage":{"total_tokens":0},"command":{"data":{"groups":[{"name":"Gemini Models","buckets":[{"id":"g-week","window":"weekly","remaining_fraction":0.73,"reset_time":"2027-01-05T22:34:32Z"}]},{"name":"Claude and GPT models","buckets":[{"id":"o-5h","window":"five_hour","remaining_fraction":0.1}]}]}}}"#)
+    let snapshot = parse_gemini(std.json.Cursor.new(raw.view_of()), NOW)?
+    assert snapshot.state == "ok" && snapshot.windows.len() == 2
+    assert snapshot.windows[0].label == "Week" && snapshot.windows[0].left > 72.9 && snapshot.windows[0].left < 73.1
+    assert snapshot.windows[1].label == "5h · Claude/GPT" && snapshot.windows[1].reset == 0
+}
+
+test "gemini refuses paid reports and buckets it cannot read" {
+    let paid = std.bytes.of_str(r#"{"status":"SUCCESS","num_turns":0,"usage":{"total_tokens":12}}"#)
+    assert parse_gemini(std.json.Cursor.new(paid.view_of()), NOW)?.state == "blocked"
+    let counted = std.bytes.of_str(r#"{"status":"SUCCESS","num_turns":0,"usage":{"total_tokens":0},"command":{"data":{"groups":[{"name":"Gemini Models","buckets":[{"id":"a","window":"weekly","remaining_amount":3}]}]}}}"#)
+    let snapshot = parse_gemini(std.json.Cursor.new(counted.view_of()), NOW)?
+    assert snapshot.state == "format" && snapshot.windows.is_empty()
+}
+
+test "grok documented and undocumented readings agree and are told apart" {
+    let documented = std.bytes.of_str(r#"{"status":"ok","plan":"Pro","period":"weekly","usedPercent":42.5,"resetsAt":"2027-01-05T00:00:00Z"}"#)
+    let first = parse_grok_usage(std.json.Cursor.new(documented.view_of()), NOW)?
+    assert first.state == "ok" && !first.experimental && first.windows[0].left == 57.5
+    let billing = std.bytes.of_str(r#"{"config":{"creditUsagePercent":100.0,"currentPeriod":{"type":"USAGE_PERIOD_TYPE_WEEKLY","end":"2026-12-31T23:41:22.345+00:00"}},"subscription_tier":"Free"}"#)
+    let second = parse_grok_billing(std.json.Cursor.new(billing.view_of()), NOW)?
+    assert second.state == "ok" && second.experimental && second.plan == "Free"
+    assert second.windows[0].left == 0.0 && second.windows[0].label == "Week"
+}
+
+test "grok without a percentage stays unknown" {
+    let raw = std.bytes.of_str(r#"{"config":{"currentPeriod":{"type":"USAGE_PERIOD_TYPE_WEEKLY","end":"2027-01-05T00:00:00Z"}}}"#)
+    let snapshot = parse_grok_billing(std.json.Cursor.new(raw.view_of()), NOW)?
+    assert snapshot.state == "no_data" && snapshot.windows.is_empty()
+}

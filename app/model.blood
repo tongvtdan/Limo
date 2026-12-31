@@ -1,0 +1,90 @@
+namespace limo
+
+/// One provider quota window. `reset` is epoch seconds, 0 when the provider did not report one.
+/// `scope` is empty for account-wide windows and names the model for model-specific ones.
+@derive(std.Json)
+pub struct Window {
+    pub id: str
+    pub label: str
+    pub scope: str
+    pub minutes: u64
+    pub used: f64
+    pub left: f64
+    pub reset: u64
+}
+
+/// One provider reading. `partial` means at least one window was dropped as expired or invalid.
+@derive(std.Json)
+pub struct Snapshot {
+    pub provider: str
+    pub state: str
+    pub plan: str
+    pub account: str
+    pub observed: u64
+    pub partial: bool
+    /// True when the reading came from an interface the vendor does not document.
+    pub experimental: bool
+    pub windows: Vec<Window>
+}
+
+pub fn empty(provider: str, state: str, now: u64) -> Snapshot {
+    let windows: Vec<Window> = []
+    Snapshot { provider: provider.clone(), state: state.clone(), plan: "", account: "", observed: now, partial: false, experimental: false, windows }
+}
+
+/// Adds a validated window. Returns false when it was rejected.
+pub fn admit(mut snapshot: Snapshot, id: str, label: str, scope: str, minutes: u64, used: f64, reset: u64, now: u64) -> bool {
+    if !(used >= 0.0 && used <= 100.0) || (reset != 0 && reset <= now) {
+        snapshot.partial = true
+        return false
+    }
+    snapshot.windows.push(Window { id: id.clone(), label: label.clone(), scope: scope.clone(), minutes, used, left: 100.0 - used, reset })
+    true
+}
+
+/// A stable display order: account-wide windows first, shortest window first.
+pub fn order(mut snapshot: Snapshot) {
+    snapshot.windows.sort_by { a, b =>
+        let ga: u64 = if a.scope == "" { 0 } else { 1 }
+        let gb: u64 = if b.scope == "" { 0 } else { 1 }
+        if ga < gb || (ga == gb && (a.minutes < b.minutes || (a.minutes == b.minutes && a.label < b.label))) {
+            .Less
+        } else if ga > gb || a.minutes > b.minutes || a.label > b.label {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+}
+
+pub fn window_label(minutes: u64) -> str {
+    if minutes == 10080 {
+        "Week"
+    } else if minutes >= 1440 && minutes % 1440 == 0 {
+        "${minutes / 1440}d"
+    } else if minutes % 60 == 0 {
+        "${minutes / 60}h"
+    } else {
+        "${minutes}m"
+    }
+}
+
+/// Epoch seconds of an RFC 3339 instant, whatever offset it was written with.
+pub fn epoch_seconds(stamp: str) -> u64 fails { std.Malformed, std.Overflow, Unreadable } {
+    let text = std.time.format_rfc3339(std.time.parse_rfc3339(stamp)?)
+    let days = std.time.days_from_civil(std.time.parse_date(std.text.splitn(text, "T", 2)[0].clone())?)
+    let clock = std.text.split(std.text.splitn(text, "T", 2)[1], ":")
+    if days < 0 || clock.len() < 3 { fail Unreadable.Format }
+    let second = std.text.splitn(std.text.splitn(clock[2], "Z", 2)[0], ".", 2)[0].clone()
+    days.to_u64() * 86400 + std.num.parse_u64(clock[0])? * 3600 + std.num.parse_u64(clock[1])? * 60 + std.num.parse_u64(second)?
+}
+
+/// Stable, non-reversible tag so an account id never leaves the engine.
+@overflow(wrap)
+pub fn account_tag(raw: str) -> str {
+    let h: u64 = 14695981039346656037u64
+    for i in 0u64..raw.len() {
+        h = (h ^ raw.byte(i).to_u64()) * 1099511628211u64
+    }
+    "${h}"
+}

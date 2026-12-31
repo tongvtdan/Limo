@@ -1,0 +1,111 @@
+namespace limo
+
+/// Any line this parser cannot read.
+@derive(Copy)
+pub enum Unreadable {
+    Format,
+}
+
+priv fn month_number(name: str) -> u64 {
+    match name {
+        "Jan" => 1, "Feb" => 2, "Mar" => 3, "Apr" => 4, "May" => 5, "Jun" => 6,
+        "Jul" => 7, "Aug" => 8, "Sep" => 9, "Oct" => 10, "Nov" => 11, "Dec" => 12,
+        _ => 0,
+    }
+}
+
+/// Seconds after midnight for `3:20am`, `10pm` and similar.
+priv fn clock_seconds(text: str) -> u64 fails { std.Malformed, std.Overflow, NotFound, Unreadable } {
+    let pm = text.ends_with("pm")
+    if !pm && !text.ends_with("am") { fail Unreadable.Format }
+    let body = std.text.strip_suffix(text, if pm { "pm" } else { "am" })?
+    let parts = std.text.split(body, ":")
+    let hour = std.num.parse_u64(parts[0])?
+    let minute: u64 = if parts.len() > 1 { std.num.parse_u64(parts[1])? } else { 0 }
+    if hour == 0 || hour > 12 || minute > 59 { fail Unreadable.Format }
+    let half: u64 = if pm { 12 } else { 0 }
+    (hour % 12 + half) * 3600 + minute * 60
+}
+
+priv fn day_start(year: u64, month: u64, day: u64) -> u64 fails { std.Malformed, Unreadable } {
+    let mm = if month < 10 { "0${month}" } else { "${month}" }
+    let dd = if day < 10 { "0${day}" } else { "${day}" }
+    let days = std.time.days_from_civil(std.time.parse_date("${year}-${mm}-${dd}")?)
+    if days < 0 { fail Unreadable.Format }
+    days.to_u64() * 86400
+}
+
+/// Parses the UTC reset phrase Claude Code prints when it runs with `TZ=UTC`.
+pub fn parse_reset(text: str, now: u64) -> u64 fails { std.Malformed, std.Overflow, NotFound, Unreadable } {
+    let body = std.text.strip_suffix(text, " (UTC)")?
+    let year = std.time.civil_from_days((now / 86400).to_i64()).year.to_u64()
+    if !std.text.contains(body, " at ") {
+        let midnight = now - now % 86400
+        let at = midnight + clock_seconds(body)?
+        return if at > now { at } else { at + 86400 }
+    }
+    let halves = std.text.split(body, " at ")
+    if halves.len() != 2 { fail Unreadable.Format }
+    let words = std.text.split_whitespace(halves[0].replace(",", " "))
+    if words.len() < 2 { fail Unreadable.Format }
+    let month = month_number(words[0])
+    if month == 0 { fail Unreadable.Format }
+    let day = std.num.parse_u64(words[1])?
+    let seconds = clock_seconds(halves[1])?
+    if words.len() > 2 {
+        return day_start(std.num.parse_u64(words[2])?, month, day)? + seconds
+    }
+    let at = day_start(year, month, day)? + seconds
+    if at + 172800 < now { day_start(year + 1, month, day)? + seconds } else { at }
+}
+
+priv fn claude_line(mut snapshot: Snapshot, head: str, rest: str, now: u64) fails { std.Malformed, std.Overflow, NotFound, Unreadable } {
+    let parts = std.text.split(rest, " · ")
+    let used = std.num.parse_f64(std.text.strip_suffix(parts[0], "% used")?)?
+    let reset: u64 = 0
+    for part in parts {
+        if part.starts_with("resets ") {
+            reset = parse_reset(std.text.strip_prefix(part, "resets ")?, now)?
+        }
+    }
+    if head == "Current session" {
+        let _ = admit(mut snapshot, "session", "5h", "", 300, used, reset, now)
+    } else {
+        let inner = std.text.strip_suffix(std.text.strip_prefix(head, "Current week (")?, ")")?
+        if inner == "all models" {
+            let _ = admit(mut snapshot, "week", "Week", "", 10080, used, reset, now)
+        } else {
+            let _ = admit(mut snapshot, "week.${inner}", "Week · ${inner}", inner, 10080, used, reset, now)
+        }
+    }
+}
+
+/// Parses the text report of `claude -p "/usage"`. An unreadable quota line rejects the whole
+/// reading: a silently missing window could overstate what is left.
+pub fn parse_usage(report: str, now: u64) -> Snapshot {
+    if std.text.contains(report, "last-known") {
+        return empty("claude", "offline", now)
+    }
+    if !std.text.contains(report, "using your subscription") {
+        return empty("claude", "unsupported", now)
+    }
+    let snapshot = empty("claude", "ok", now)
+    for line in std.text.split(report, "\n") {
+        if !line.starts_with("Current ") { continue }
+        let halves = std.text.splitn(line, ": ", 2)
+        if halves.len() != 2 { return empty("claude", "format", now) }
+        try {
+            claude_line(mut snapshot, halves[0].clone(), halves[1].clone(), now)?
+        } catch {
+            std.Malformed { .. } => { return empty("claude", "format", now) }
+            std.Overflow { .. } => { return empty("claude", "format", now) }
+            std.NotFound { .. } => { return empty("claude", "format", now) }
+            Unreadable.Format => { return empty("claude", "format", now) }
+        }
+    }
+    if snapshot.windows.is_empty() {
+        snapshot.state = "no_data"
+    }
+    order(mut snapshot)
+    snapshot
+}

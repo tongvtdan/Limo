@@ -1,0 +1,136 @@
+namespace limo
+
+pub const FRESH_SECONDS: u64 = 600
+
+/// What has already been announced for one account window.
+@derive(std.Json)
+pub struct Mark {
+    pub key: str
+    pub reset: u64
+    pub level: u64
+}
+
+/// `level` 1 is 20% remaining, 2 is 10%, 3 is exhausted and 0 is restored.
+@derive(std.Json)
+pub struct Alert {
+    pub provider: str
+    pub window: str
+    pub left: f64
+    pub reset: u64
+    pub level: u64
+    pub alternative: str
+}
+
+@derive(std.Json)
+pub struct Input {
+    pub now: u64
+    pub order: Vec<str>
+    pub pinned: Vec<str>
+    pub snapshots: Vec<Snapshot>
+    pub ledger: Vec<Mark>
+}
+
+@derive(std.Json)
+pub struct Verdict {
+    pub alerts: Vec<Alert>
+    pub ledger: Vec<Mark>
+    pub low: str
+    pub alternative: str
+}
+
+priv fn fresh(snapshot: Snapshot, now: u64) -> bool {
+    snapshot.state == "ok" && snapshot.observed <= now && now - snapshot.observed <= FRESH_SECONDS
+}
+
+priv fn live(window: Window, now: u64) -> bool {
+    window.reset == 0 || window.reset > now
+}
+
+/// Lowest account-wide remaining value, or 101 when nothing current is known.
+priv fn tightest(snapshot: Snapshot, now: u64) -> f64 {
+    let low: f64 = 101.0
+    if fresh(snapshot, now) {
+        for window in snapshot.windows {
+            if window.scope == "" && live(window, now) && window.left < low {
+                low = window.left
+            }
+        }
+    }
+    low
+}
+
+/// First provider in the user's order with every account-wide window known and above 25%.
+priv fn alternative_to(input: Input, low: str) -> str {
+    for name in input.order {
+        if name == low { continue }
+        for snapshot in input.snapshots {
+            if snapshot.provider != name || snapshot.partial { continue }
+            let left = tightest(snapshot, input.now)
+            if left > 25.0 && left <= 100.0 {
+                return name.clone()
+            }
+        }
+    }
+    ""
+}
+
+priv fn level_of(left: f64) -> u64 {
+    if left <= 0.0 { 3 } else if left <= 10.0 { 2 } else if left <= 20.0 { 1 } else { 0 }
+}
+
+/// Reset instants jitter by a few seconds between reads; this is still the same cycle.
+priv fn same_cycle(a: u64, b: u64) -> bool {
+    let gap = if a > b { a - b } else { b - a }
+    gap < 300
+}
+
+pub fn judge(input: Input) -> Verdict {
+    let alerts: Vec<Alert> = []
+    let ledger: Vec<Mark> = []
+    let seen: Vec<str> = []
+    for snapshot in input.snapshots {
+        if !fresh(snapshot, input.now) { continue }
+        let other = alternative_to(input, snapshot.provider)
+        for window in snapshot.windows {
+            if !live(window, input.now) { continue }
+            let key = "${snapshot.provider}|${snapshot.account}|${window.id}"
+            let level = level_of(window.left)
+            let prior: u64 = 0
+            let exhausted = false
+            for mark in input.ledger {
+                if mark.key != key { continue }
+                exhausted = mark.level == 3
+                if same_cycle(mark.reset, window.reset) {
+                    prior = mark.level
+                }
+            }
+            let stored = if prior > level { prior } else { level }
+            if exhausted && window.left > 0.0 {
+                alerts.push(Alert { provider: snapshot.provider.clone(), window: window.label.clone(), left: window.left, reset: window.reset, level: 0, alternative: "" })
+                stored = level
+            } else if level > prior {
+                alerts.push(Alert { provider: snapshot.provider.clone(), window: window.label.clone(), left: window.left, reset: window.reset, level, alternative: other.clone() })
+            }
+            seen.push(key.clone())
+            ledger.push(Mark { key, reset: window.reset, level: stored })
+        }
+    }
+    for mark in input.ledger {
+        let replaced = seen.find_index { k => k == mark.key }
+        if replaced.is_none() {
+            ledger.push(Mark { key: mark.key.clone(), reset: mark.reset, level: mark.level })
+        }
+    }
+    let low = ""
+    for name in input.order {
+        if low != "" { break }
+        if input.pinned.find_index({ p => p == name }).is_none() { continue }
+        for snapshot in input.snapshots {
+            if snapshot.provider == name && tightest(snapshot, input.now) <= 20.0 {
+                low = name.clone()
+            }
+        }
+    }
+    let alternative = if low == "" { "" } else { alternative_to(input, low) }
+    Verdict { alerts, ledger, low, alternative }
+}

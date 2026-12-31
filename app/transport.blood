@@ -1,0 +1,248 @@
+namespace limo
+
+priv const CALL_BUDGET_NS: u64 = 25_000_000_000
+
+/// Only what the CLIs need. API keys are deliberately left out so each reports the
+/// subscription login, and `TZ=UTC` makes reset times unambiguous.
+priv fn child_env() -> Vec<str> needs { std.sys.Env } {
+    let env: Vec<str> = []
+    for key in ["HOME", "USER", "LOGNAME", "TMPDIR", "LANG", "CODEX_HOME", "CLAUDE_CONFIG_DIR", "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "SSL_CERT_FILE", "NODE_EXTRA_CA_CERTS"] {
+        if std.sys.Env.var(key) is .Some(value) {
+            env.push("${key}=${value}")
+        }
+    }
+    let home = std.sys.Env.var("HOME") ?? ""
+    env.push("PATH=${home}/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin")
+    env.push("TZ=UTC")
+    env.push("DISABLE_AUTOUPDATER=1")
+    env.push("AGY_CLI_DISABLE_AUTO_UPDATE=1")
+    env
+}
+
+priv fn invocation(program: str, args: Vec<str>, cwd: str) -> std.sys.Command needs { std.sys.Env } {
+    let cmd = std.sys.command(program)
+    cmd.args = args.clone()
+    cmd.cwd = cwd.clone()
+    cmd.env = .Some(child_env())
+    cmd.timeout_ns = CALL_BUDGET_NS
+    cmd
+}
+
+priv fn start(program: str, args: Vec<str>, cwd: str) -> std.sys.IoChild needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
+    let options = std.sys.SpawnOptions.piped()
+    options.stderr = .Null
+    std.sys.spawn_io(invocation(program, args, cwd), options)?
+}
+
+/// Reads the next chunk. Returns false at end of output.
+priv fn pull(mut child: std.sys.IoChild, mut into: std.bytes.Bytes) -> bool fails { std.sys.IoError } {
+    let got = child.read_stdout_some(mut into)?
+    got != 0 && into.len() < 1_000_000
+}
+
+/// Waits for the JSON-RPC response carrying `id`, skipping notifications.
+priv fn reply(mut child: std.sys.IoChild, mut seen: std.bytes.Bytes, id: u64) -> str fails { std.sys.IoError } {
+    let open = true
+    while true {
+        if (try seen.to_str()).ok() is .Some(text) {
+            let lines = std.text.split(text, "\n")
+            for i in 0u64..lines.len() {
+                if i + 1 == lines.len() && open { break }
+                let raw = std.bytes.of_str(lines[i])
+                let found = (try std.json.Cursor.new(raw.view_of()).opt_u64("id")).ok() ?? .None
+                // Requests from the server carry a method and can reuse our ids.
+                let request = (try std.json.Cursor.new(raw.view_of()).opt_str("method")).ok() ?? .None
+                if found == .Some(id) && request.is_none() {
+                    return lines[i].clone()
+                }
+            }
+        }
+        if !open { break }
+        open = pull(mut child, mut seen)?
+    }
+    ""
+}
+
+priv fn send(mut child: std.sys.IoChild, line: str) fails { std.sys.IoError } {
+    let framed = "${line}\n"
+    child.write_all(std.bytes.of_str(framed).view_of())?
+}
+
+priv fn codex_failure(response: std.json.Cursor, now: u64) -> Snapshot fails { std.json.Bad } {
+    let message = std.text.ascii_lower_str(response.field("error")?.str_or("message", "")?)
+    for marker in ["auth", "login", "log in", "401", "sign in"] {
+        if std.text.contains(message, marker) {
+            return empty("codex", "reconnect", now)
+        }
+    }
+    empty("codex", "error", now)
+}
+
+priv fn talk_codex(mut child: std.sys.IoChild, now: u64) -> Snapshot fails { std.sys.IoError, std.json.Bad } {
+    let seen = std.bytes.Bytes.new()
+    send(mut child, r#"{"id":1,"method":"initialize","params":{"clientInfo":{"name":"limo","version":"0.12.0"}}}"#)?
+    let hello = reply(mut child, mut seen, 1)?
+    if hello == "" { return empty("codex", "error", now) }
+    send(mut child, r#"{"method":"initialized","params":{}}"#)?
+    send(mut child, r#"{"id":2,"method":"account/rateLimits/read","params":{}}"#)?
+    let answer = reply(mut child, mut seen, 2)?
+    if answer == "" { return empty("codex", "error", now) }
+    let response_bytes = std.bytes.of_str(answer)
+    let response = std.json.Cursor.new(response_bytes.view_of())
+    if response.opt_field("error")? is .Some(_) {
+        return codex_failure(response, now)?
+    }
+    parse_codex(response.field("result")?, now)?
+}
+
+pub fn read_codex(program: str, cwd: str, now: u64) -> Snapshot needs { std.sys.Env, std.sys.Process } {
+    try {
+        let child = start(program, ["app-server"], cwd)?
+        defer child.abort()
+        return talk_codex(mut child, now)?
+    } catch {
+        std.sys.IoError { kind: .NotFound, .. } => empty("codex", "not_installed", now),
+        std.sys.IoError { kind: .TimedOut, .. } => empty("codex", "timeout", now),
+        std.sys.IoError { .. } => empty("codex", "error", now),
+        std.json.Bad { .. } => empty("codex", "format", now),
+    }
+}
+
+priv fn output_of(program: str, args: Vec<str>, cwd: str) -> str needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError, std.Malformed } {
+    let child = start(program, args, cwd)?
+    defer child.abort()
+    child.close_stdin()
+    let seen = std.bytes.Bytes.new()
+    while pull(mut child, mut seen)? {}
+    seen.to_str()?
+}
+
+priv fn ask_claude(program: str, cwd: str, now: u64) -> Snapshot needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let status_text = output_of(program, ["auth", "status", "--json"], cwd)?
+    let status_bytes = std.bytes.of_str(status_text)
+    let status = std.json.Cursor.new(status_bytes.view_of())
+    if !status.bool_or("loggedIn", false)? {
+        return empty("claude", "reconnect", now)
+    }
+    if status.str_or("authMethod", "")? != "claude.ai" {
+        return empty("claude", "unsupported", now)
+    }
+    let plan = status.str_or("subscriptionType", "")?
+    let account = status.str_or("orgId", "")?
+    let report_text = output_of(program, ["-p", "/usage", "--output-format", "json", "--no-session-persistence", "--settings", r#"{"disableAllHooks":true}"#, "--strict-mcp-config"], cwd)?
+    let report_bytes = std.bytes.of_str(report_text)
+    let report = std.json.Cursor.new(report_bytes.view_of())
+    let snapshot = read_report(report, now)?
+    snapshot.plan = plan
+    snapshot.account = account_tag(account)
+    snapshot
+}
+
+/// Refuses any report that is not proven free: a CLI that sent `/usage` to a model would
+/// spend the quota this app exists to protect.
+pub fn read_report(report: std.json.Cursor, now: u64) -> Snapshot fails { std.json.Bad } {
+    let turns = report.opt_u64("num_turns")? ?? 1
+    let cost = report.opt_f64("total_cost_usd")? ?? 1.0
+    if turns != 0 || cost != 0.0 {
+        return empty("claude", "blocked", now)
+    }
+    if report.bool_or("is_error", true)? {
+        return empty("claude", "error", now)
+    }
+    parse_usage(report.field("result")?.as_str()?, now)
+}
+
+pub fn read_claude(program: str, cwd: str, now: u64) -> Snapshot needs { std.sys.Env, std.sys.Process } {
+    try {
+        return ask_claude(program, cwd, now)?
+    } catch {
+        std.sys.IoError { kind: .NotFound, .. } => empty("claude", "not_installed", now),
+        std.sys.IoError { kind: .TimedOut, .. } => empty("claude", "timeout", now),
+        std.sys.IoError { .. } => empty("claude", "error", now),
+        std.json.Bad { .. } => empty("claude", "format", now),
+        std.Malformed { .. } => empty("claude", "format", now),
+    }
+}
+priv fn succeeded(output: std.sys.Output) -> bool {
+    match output.status {
+        .Code { code } => code == 0,
+        _ => false,
+    }
+}
+
+priv fn said(output: std.sys.Output) -> str {
+    std.text.ascii_lower_str("${output.stderr}\n${output.stdout}")
+}
+
+priv fn ask_gemini(program: str, cwd: str, now: u64) -> Snapshot needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError, std.json.Bad } {
+    let output = std.sys.Process.run_status(invocation(program, ["usage", "--json"], cwd))?
+    if !succeeded(output) {
+        let state = if std.text.contains(said(output), "sign in") { "reconnect" } else { "error" }
+        return empty("gemini", state, now)
+    }
+    let bytes = std.bytes.of_str(output.stdout)
+    parse_gemini(std.json.Cursor.new(bytes.view_of()), now)?
+}
+
+pub fn read_gemini(program: str, cwd: str, now: u64) -> Snapshot needs { std.sys.Env, std.sys.Process } {
+    try {
+        return ask_gemini(program, cwd, now)?
+    } catch {
+        std.sys.IoError { kind: .NotFound, .. } => empty("gemini", "not_installed", now),
+        std.sys.IoError { kind: .TimedOut, .. } => empty("gemini", "timeout", now),
+        std.sys.IoError { .. } => empty("gemini", "error", now),
+        std.json.Bad { .. } => empty("gemini", "format", now),
+    }
+}
+
+priv fn talk_grok(mut child: std.sys.IoChild, now: u64) -> Snapshot fails { std.sys.IoError, std.json.Bad } {
+    let seen = std.bytes.Bytes.new()
+    send(mut child, r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"clientCapabilities":{}}}"#)?
+    if reply(mut child, mut seen, 1)? == "" { return empty("grok", "error", now) }
+    send(mut child, r#"{"jsonrpc":"2.0","id":2,"method":"_x.ai/billing","params":{}}"#)?
+    let answer = reply(mut child, mut seen, 2)?
+    if answer == "" { return empty("grok", "error", now) }
+    let response_bytes = std.bytes.of_str(answer)
+    let response = std.json.Cursor.new(response_bytes.view_of())
+    if response.opt_field("error")? is .Some(failure) {
+        let message = std.text.ascii_lower_str(failure.str_or("message", "")?)
+        if std.text.contains(message, "auth") { return empty("grok", "reconnect", now) }
+        // The request is undocumented: a CLI that no longer knows it has changed under us.
+        let state = if std.text.contains(message, "not found") { "format" } else { "error" }
+        return empty("grok", state, now)
+    }
+    parse_grok_billing(response.field("result")?, now)?
+}
+
+/// The documented command first. Only when this account cannot use it, and only if allowed,
+/// the undocumented request; so the reading moves to the documented one by itself.
+priv fn ask_grok(program: str, cwd: str, now: u64, experimental: bool) -> Snapshot needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError, std.json.Bad } {
+    let output = std.sys.Process.run_status(invocation(program, ["--no-auto-update", "usage", "--json"], cwd))?
+    if std.text.contains(said(output), "managed by your team") {
+        return empty("grok", "unsupported", now)
+    }
+    if succeeded(output) {
+        let bytes = std.bytes.of_str(output.stdout)
+        return parse_grok_usage(std.json.Cursor.new(bytes.view_of()), now)?
+    }
+    if std.text.contains(said(output), "not signed in") {
+        return empty("grok", "reconnect", now)
+    }
+    if !experimental {
+        return empty("grok", "route", now)
+    }
+    let child = start(program, ["--no-auto-update", "agent", "--no-leader", "stdio"], cwd)?
+    defer child.abort()
+    talk_grok(mut child, now)?
+}
+
+pub fn read_grok(program: str, cwd: str, now: u64, experimental: bool) -> Snapshot needs { std.sys.Env, std.sys.Process } {
+    try {
+        return ask_grok(program, cwd, now, experimental)?
+    } catch {
+        std.sys.IoError { kind: .NotFound, .. } => empty("grok", "not_installed", now),
+        std.sys.IoError { kind: .TimedOut, .. } => empty("grok", "timeout", now),
+        std.sys.IoError { .. } => empty("grok", "error", now),
+        std.json.Bad { .. } => empty("grok", "format", now),
+    }
+}

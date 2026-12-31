@@ -1,0 +1,5 @@
+Package {
+    name: "limo"
+    version: "0.12.0"
+    entry: "limo.main"
+}

@@ -1,0 +1,29 @@
+namespace limo
+
+/// `quota <provider> <path> <cwd> <now>` for codex, claude, gemini and grok (grok takes a final
+/// `experimental` to allow its undocumented request), or `quota rules` with JSON on stdin.
+/// The shell passes `now`, so the engine never reads a clock.
+pub fn main() needs { std.sys.Stdio, std.sys.Env, std.sys.Process } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let mode = std.sys.Env.arg(0) ?? ""
+    if mode == "rules" {
+        let input = std.sys.Stdio.read_all_bytes(1048576)?.to_str()?
+        let verdict = judge(std.json.decode(input)?)
+        std.sys.Stdio.write_out(std.json.encode(verdict))?
+        return
+    }
+    let program = std.sys.Env.arg(1) ?? mode.clone()
+    let cwd = std.sys.Env.arg(2) ?? ""
+    let now = std.num.parse_u64(std.sys.Env.arg(3) ?? "") ?? 0
+    if now == 0 {
+        std.sys.Stdio.write_out(std.json.encode(empty(mode, "error", 0)))?
+        return
+    }
+    let snapshot = match mode.clone() {
+        "codex" => read_codex(program, cwd, now),
+        "claude" => read_claude(program, cwd, now),
+        "gemini" => read_gemini(program, cwd, now),
+        "grok" => read_grok(program, cwd, now, (std.sys.Env.arg(4) ?? "") == "experimental"),
+        _ => empty(mode, "unsupported", now),
+    }
+    std.sys.Stdio.write_out(std.json.encode(snapshot))?
+}
